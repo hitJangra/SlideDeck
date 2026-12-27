@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+.env
+.env.*
+*.log
+*.local
+.DS_Store
+Thumbs.db
+
+.agents/
+skills-lock.json
+WORK_LOG.md
+_local/
