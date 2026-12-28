@@ -17,28 +17,39 @@ export type CvState =
 export type RejectReason = "too_dark" | "blurry" | "low_text" | "chatter";
 
 export interface CvConfig {
-  flipThreshold: number; // fraction of blocks changed to trigger page flip (default 0.35)
-  blockHammingThreshold: number; // per-block 64-bit dHash distance threshold (default 10)
-  blockMeanThreshold: number; // per-block mean luminance shift threshold (default 18)
+  flipThreshold: number; // fraction of un-occluded blocks changed to trigger page flip (default 0.35)
+  blockHammingThreshold: number; // per-block 64-bit dHash distance threshold (default 14)
+  blockMeanThreshold: number; // per-block mean luminance shift threshold (default 24)
   darkMeanThreshold: number; // reject nearly black transitions (default 14)
   blurThreshold: number; // minimum Laplacian variance (default 35)
   edgeThreshold: number; // minimum Sobel edge density (default 0.022)
-  maxBufferFrames: number; // rolling candidate frames per slide (default 7)
-  bufferWindowSec: number; // rolling window length in seconds (default 15)
-  occlusionDeviationWeight: number; // λ penalty for deviation from temporal median (default 1.0)
+  maxBufferFrames: number; // slide-wide diverse candidate frames per slide (default 7)
+  bufferWindowSec: number; // rolling window length in seconds (default 90)
+  occlusionDeviationWeight: number; // lambda penalty for deviation from temporal median (default 1.0)
+  minStableFrames: number; // minimum consecutive clean frames before Auto commits (default 2)
+  dedupeThreshold: number; // max blockDiffRatio to treat two slides as duplicates (default 0.22)
 }
 
 export const DEFAULT_CV_CONFIG: CvConfig = {
   flipThreshold: 0.35,
-  blockHammingThreshold: 10,
-  blockMeanThreshold: 18,
+  blockHammingThreshold: 14,
+  blockMeanThreshold: 24,
   darkMeanThreshold: 14,
   blurThreshold: 35,
   edgeThreshold: 0.022,
   maxBufferFrames: 7,
-  bufferWindowSec: 15,
+  bufferWindowSec: 90,
   occlusionDeviationWeight: 1.0,
+  minStableFrames: 2,
+  dedupeThreshold: 0.22,
 };
+
+export interface BoardBackgroundInfo {
+  bgLuma: number;
+  hasBoardBg: boolean;
+  isLightBoard: boolean;
+  peakFraction: number;
+}
 
 export interface FrameQualityMetrics {
   meanLuminance: number;
@@ -54,6 +65,7 @@ export interface BlockHash {
   lo: number;
   mean: number;
   variance: number;
+  occluded?: boolean;
 }
 
 export interface BoundaryResult {
@@ -63,6 +75,7 @@ export interface BoundaryResult {
   totalBlocks: number;
   meanHamming: number;
   meanDelta: number;
+  changedMask: Uint8Array;
 }
 
 export interface PipelineFrameInput {
@@ -77,6 +90,7 @@ export interface PipelineFrameInput {
 }
 
 export interface CommittedSlide {
+  dedupeId: string;
   videoId: string;
   timestampSec: number;
   bestFrameIndex: number;

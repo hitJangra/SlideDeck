@@ -1,20 +1,25 @@
 import { ChevronLeft, ChevronRight, Clapperboard, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { applyFilterToRgba, FilterMode } from "../../core/cv";
 import { formatTimestamp } from "../../core/utils/filename";
 import { UiSlide } from "../hooks/useSlideDeck";
 
 interface SlideGridProps {
   hasVideo: boolean;
   slides: UiSlide[];
+  filter: FilterMode;
   ghostErase: boolean;
   onDelete: (id: string) => void;
   onMove: (fromIndex: number, toIndex: number) => void;
 }
 
+const PREVIEW_MAX_WIDTH = 400;
+
 function SlideCard({
   slide,
   index,
   total,
+  filter,
   ghostErase,
   isDragTarget,
   onDelete,
@@ -27,6 +32,7 @@ function SlideCard({
   slide: UiSlide;
   index: number;
   total: number;
+  filter: FilterMode;
   ghostErase: boolean;
   isDragTarget: boolean;
   onDelete: (id: string) => void;
@@ -37,7 +43,48 @@ function SlideCard({
   onDragEnd: () => void;
 }) {
   const [loaded, setLoaded] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const src = ghostErase ? slide.medianThumbUrl : slide.thumbUrl;
+  const sourceBlob = ghostErase ? slide.record.medianBlob : slide.record.bestBlob;
+
+  // Live WYSIWYG canvas preview using the exact CV filter pipeline (Paper / Gray)
+  useEffect(() => {
+    if (filter === "original") return;
+    let cancelled = false;
+    setLoaded(false);
+
+    void (async () => {
+      try {
+        const bmp = await createImageBitmap(sourceBlob);
+        try {
+          if (cancelled) return;
+          const canvas = canvasRef.current;
+          if (!canvas) return;
+          const scale = bmp.width > PREVIEW_MAX_WIDTH ? PREVIEW_MAX_WIDTH / bmp.width : 1;
+          const w = Math.max(1, Math.round(bmp.width * scale));
+          const h = Math.max(1, Math.round(bmp.height * scale));
+          canvas.width = w;
+          canvas.height = h;
+
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
+          if (!ctx) return;
+          ctx.drawImage(bmp, 0, 0, w, h);
+          const img = ctx.getImageData(0, 0, w, h);
+          const filtered = applyFilterToRgba(img.data, filter);
+          ctx.putImageData(new ImageData(new Uint8ClampedArray(filtered), w, h), 0, 0);
+          if (!cancelled) setLoaded(true);
+        } finally {
+          bmp.close();
+        }
+      } catch {
+        if (!cancelled) setLoaded(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [filter, sourceBlob]);
 
   return (
     <article
@@ -61,15 +108,25 @@ function SlideCard({
     >
       <div className="relative aspect-video w-full overflow-hidden">
         {!loaded ? <div className="sd-skeleton absolute inset-0" aria-hidden="true" /> : null}
-        <img
-          src={src}
-          alt={formatTimestamp(slide.timestampSec)}
-          loading="lazy"
-          onLoad={() => setLoaded(true)}
-          className={`h-full w-full object-cover transition-opacity duration-200 ${
-            loaded ? "opacity-100" : "opacity-0"
-          }`}
-        />
+        {filter === "original" ? (
+          <img
+            src={src}
+            alt={formatTimestamp(slide.timestampSec)}
+            loading="lazy"
+            onLoad={() => setLoaded(true)}
+            className={`h-full w-full object-cover transition-opacity duration-200 ${
+              loaded ? "opacity-100" : "opacity-0"
+            }`}
+          />
+        ) : (
+          <canvas
+            ref={canvasRef}
+            aria-label={formatTimestamp(slide.timestampSec)}
+            className={`h-full w-full object-cover transition-opacity duration-200 ${
+              loaded ? "opacity-100" : "opacity-0"
+            }`}
+          />
+        )}
 
         {/* Corner timestamp pill */}
         <span
@@ -136,7 +193,14 @@ function SlideCard({
   );
 }
 
-export function SlideGrid({ hasVideo, slides, ghostErase, onDelete, onMove }: SlideGridProps) {
+export function SlideGrid({
+  hasVideo,
+  slides,
+  filter,
+  ghostErase,
+  onDelete,
+  onMove,
+}: SlideGridProps) {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [overIndex, setOverIndex] = useState<number | null>(null);
 
@@ -181,6 +245,7 @@ export function SlideGrid({ hasVideo, slides, ghostErase, onDelete, onMove }: Sl
             slide={slide}
             index={idx}
             total={slides.length}
+            filter={filter}
             ghostErase={ghostErase}
             isDragTarget={dragIndex !== null && overIndex === idx && dragIndex !== idx}
             onDelete={onDelete}

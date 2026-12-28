@@ -1,4 +1,8 @@
-import { DEFAULT_USER_SETTINGS, UserSettings } from "../utils/messages";
+import {
+  CURRENT_SETTINGS_VERSION,
+  DEFAULT_USER_SETTINGS,
+  UserSettings,
+} from "../utils/messages";
 
 const DB_NAME = "slidedeck-db";
 const DB_VERSION = 1;
@@ -8,6 +12,8 @@ export const STORE_SLIDES = "slides";
 export const STORE_HANDLES = "handles";
 export const STORE_SETTINGS = "settings";
 
+export const EXPORT_TTL_MS = 24 * 60 * 60 * 1000;
+
 export interface SessionRecord {
   videoId: string;
   title: string;
@@ -16,6 +22,7 @@ export interface SessionRecord {
   currentTimeSec: number;
   createdAt: number;
   updatedAt: number;
+  exportedAt?: number;
 }
 
 export interface SlideRecord {
@@ -103,7 +110,6 @@ export function openSlideDeckDb(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
-/** Resets cached DB connection (useful in tests when resetting fake-indexeddb). */
 export function resetDbConnection(): void {
   dbPromise = null;
 }
@@ -111,7 +117,35 @@ export function resetDbConnection(): void {
 export async function upsertSession(session: SessionRecord): Promise<void> {
   const db = await openSlideDeckDb();
   const tx = db.transaction(STORE_SESSIONS, "readwrite");
-  tx.objectStore(STORE_SESSIONS).put(session);
+  const store = tx.objectStore(STORE_SESSIONS);
+  const existing = (await reqToPromise(store.get(session.videoId))) as SessionRecord | undefined;
+  store.put({
+    ...existing,
+    ...session,
+    createdAt: existing?.createdAt ?? session.createdAt,
+  });
+  await txDone(tx);
+}
+
+export async function markSessionExported(videoId: string, exportedAt = Date.now()): Promise<void> {
+  const db = await openSlideDeckDb();
+  const tx = db.transaction(STORE_SESSIONS, "readwrite");
+  const store = tx.objectStore(STORE_SESSIONS);
+  const existing = (await reqToPromise(store.get(videoId))) as SessionRecord | undefined;
+  if (existing) {
+    store.put({ ...existing, exportedAt, updatedAt: exportedAt });
+  } else {
+    store.put({
+      videoId,
+      title: videoId,
+      cleanFileName: `${videoId}.pdf`,
+      durationSec: 0,
+      currentTimeSec: 0,
+      createdAt: exportedAt,
+      updatedAt: exportedAt,
+      exportedAt,
+    });
+  }
   await txDone(tx);
 }
 
@@ -165,10 +199,6 @@ export async function reorderSlides(videoId: string, orderedIds: string[]): Prom
   return updated;
 }
 
-/**
- * Purges all candidate slide blobs for a videoId from IndexedDB.
- * Called immediately after PDF export completes so zero clutter remains.
- */
 export async function purgeVideoSlides(videoId: string): Promise<number> {
   const db = await openSlideDeckDb();
   const tx = db.transaction(STORE_SLIDES, "readwrite");
@@ -180,6 +210,34 @@ export async function purgeVideoSlides(videoId: string): Promise<number> {
   }
   await txDone(tx);
   return keys.length;
+}
+
+/**
+ * Auto-purges all slides belonging to exported sessions older than ttlMs (default 24h)
+ * so users can tweak filters/compression right after saving without accumulating junk.
+ */
+export async function purgeExpiredExportedSessions(ttlMs = EXPORT_TTL_MS): Promise<number> {
+  const db = await openSlideDeckDb();
+  const now = Date.now();
+  const readTx = db.transaction(STORE_SESSIONS, "readonly");
+  const sessions = (await reqToPromise(
+    readTx.objectStore(STORE_SESSIONS).getAll(),
+  )) as SessionRecord[];
+
+  const expiredIds = sessions
+    .filter((s) => typeof s.exportedAt === "number" && now - s.exportedAt >= ttlMs)
+    .map((s) => s.videoId);
+
+  if (expiredIds.length === 0) return 0;
+
+  let totalPurged = 0;
+  for (const videoId of expiredIds) {
+    totalPurged += await purgeVideoSlides(videoId);
+    const delTx = db.transaction(STORE_SESSIONS, "readwrite");
+    delTx.objectStore(STORE_SESSIONS).delete(videoId);
+    await txDone(delTx);
+  }
+  return totalPurged;
 }
 
 export async function saveDirectoryHandle(
@@ -217,12 +275,37 @@ export async function loadSettings(): Promise<UserSettings> {
   const record = (await reqToPromise(tx.objectStore(STORE_SETTINGS).get("prefs"))) as
     | { key: "prefs"; value: Partial<UserSettings> }
     | undefined;
-  return { ...DEFAULT_USER_SETTINGS, ...(record?.value ?? {}) };
+
+  const merged: UserSettings = { ...DEFAULT_USER_SETTINGS, ...(record?.value ?? {}) };
+  const prevVersion = record?.value?.settingsVersion ?? 1;
+
+  if (prevVersion < CURRENT_SETTINGS_VERSION) {
+    const migrated: UserSettings = {
+      ...merged,
+      settingsVersion: CURRENT_SETTINGS_VERSION,
+      scanStepSec:
+        merged.scanStepSec === 25 || merged.scanStepSec === 10
+          ? DEFAULT_USER_SETTINGS.scanStepSec
+          : merged.scanStepSec,
+      qualityPreset:
+        prevVersion < 2 && merged.qualityPreset === "balanced"
+          ? DEFAULT_USER_SETTINGS.qualityPreset
+          : merged.qualityPreset,
+      ghostErase: prevVersion < 3 ? true : merged.ghostErase,
+    };
+    await saveSettings(migrated);
+    return migrated;
+  }
+
+  return merged;
 }
 
 export async function saveSettings(settings: UserSettings): Promise<void> {
   const db = await openSlideDeckDb();
   const tx = db.transaction(STORE_SETTINGS, "readwrite");
-  tx.objectStore(STORE_SETTINGS).put({ key: "prefs", value: settings });
+  tx.objectStore(STORE_SETTINGS).put({
+    key: "prefs",
+    value: { ...settings, settingsVersion: CURRENT_SETTINGS_VERSION },
+  });
   await txDone(tx);
 }

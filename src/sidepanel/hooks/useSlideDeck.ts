@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { QUALITY_PRESET_MAP } from "../../core/pdf/types";
+import { QUALITY_PRESET_MAP, QUALITY_WIDTH_MAP } from "../../core/pdf/types";
 import {
   deleteSlide,
   getDirectoryHandle,
   getSlidesForVideo,
   loadSettings,
+  purgeExpiredExportedSessions,
+  purgeVideoSlides,
   putSlide,
   reorderSlides,
   saveDirectoryHandle,
@@ -61,6 +63,13 @@ export type ExportState = "idle" | "saving" | "saved" | "error";
 let reqSeq = 0;
 function nextId(prefix: string): string {
   return `${prefix}_${Date.now()}_${++reqSeq}`;
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function useSlideDeck() {
@@ -161,17 +170,58 @@ export function useSlideDeck() {
     });
   }, []);
 
+  /**
+   * Inserts a newly persisted slide in chronological order when rewinding,
+   * switching modes, or using Grab Prev, while preserving manual drag reorders.
+   */
+  const insertSlideChronologically = useCallback(
+    async (record: SlideRecord) => {
+      await putSlide(record);
+      const uiSlide = recordToUi(record);
+
+      let needsReindex = false;
+      let orderedIds: string[] = [];
+
+      setSlides((prev) => {
+        const last = prev[prev.length - 1];
+        if (!last || uiSlide.timestampSec >= last.timestampSec) {
+          return [...prev, uiSlide];
+        }
+        needsReindex = true;
+        const insertAt = prev.findIndex((s) => s.timestampSec > uiSlide.timestampSec);
+        const next = [...prev];
+        if (insertAt === -1) {
+          next.push(uiSlide);
+        } else {
+          next.splice(insertAt, 0, uiSlide);
+        }
+        const reindexed = next.map((s, idx) => ({
+          ...s,
+          order: idx,
+          record: { ...s.record, order: idx },
+        }));
+        orderedIds = reindexed.map((s) => s.id);
+        return reindexed;
+      });
+
+      if (needsReindex && orderedIds.length > 0) {
+        void reorderSlides(record.videoId, orderedIds);
+      }
+    },
+    [recordToUi],
+  );
+
   const commitSlideTransfer = useCallback(
     async (transfer: CommittedSlideTransfer) => {
       const bestBlob = dataUrlToBlob(transfer.bestFrameDataUrl);
       const medianBlob =
-        transfer.bufferFrameDataUrls.length >= 3
+        transfer.bufferFrameDataUrls.length >= 2
           ? await computeMedianFrameBlob(transfer.bufferFrameDataUrls).catch(() => bestBlob)
           : bestBlob;
 
       const order = slidesRef.current.length;
       const record: SlideRecord = {
-        id: nextId("slide"),
+        id: transfer.dedupeId || nextId("slide"),
         videoId: transfer.videoId,
         order,
         timestampSec: transfer.timestampSec,
@@ -186,11 +236,9 @@ export function useSlideDeck() {
         byteSize: bestBlob.size,
       };
 
-      await putSlide(record);
-      const uiSlide = recordToUi(record);
-      setSlides((prev) => [...prev, uiSlide]);
+      await insertSlideChronologically(record);
     },
-    [recordToUi],
+    [insertSlideChronologically],
   );
 
   const sendToActiveTab = useCallback(async (message: RuntimeMessage) => {
@@ -207,7 +255,6 @@ export function useSlideDeck() {
     async (frame: CapturedFramePayload) => {
       setScanTimeSec(frame.timestampSec);
 
-      // Update session metadata silently
       void upsertSession({
         videoId: frame.videoId,
         title: frame.title,
@@ -219,37 +266,44 @@ export function useSlideDeck() {
       });
 
       if (frame.source === "time-machine" || frame.source === "scan-commit") {
-        // Post ADVANCE_SCAN_ANCHOR synchronously BEFORE awaiting IndexedDB so the
-        // worker's FIFO queue always processes it ahead of the next scan-coarse frame.
-        const advancePromise =
-          frame.source === "scan-commit" && cvWorkerRef.current
-            ? callCvWorker({
-                id: nextId("adv"),
-                type: "ADVANCE_SCAN_ANCHOR",
-              })
-            : null;
+        const slideId = nextId("slide");
 
-        const blob = dataUrlToBlob(frame.dataUrl);
+        if (cvWorkerRef.current) {
+          const regResp = await callCvWorker({
+            id: nextId("reg"),
+            type: "REGISTER_SLIDE",
+            dedupeId: slideId,
+            grayB64: frame.grayB64,
+            advanceAnchor: frame.source === "scan-commit",
+            checkDuplicate: true,
+          });
+          if (regResp.type === "REGISTER_RESULT" && regResp.duplicate) {
+            return;
+          }
+        }
+
+        const bestBlob = dataUrlToBlob(frame.dataUrl);
+        const medianBlob =
+          frame.bufferDataUrls && frame.bufferDataUrls.length >= 2
+            ? await computeMedianFrameBlob(frame.bufferDataUrls).catch(() => bestBlob)
+            : bestBlob;
+
         const record: SlideRecord = {
-          id: nextId("slide"),
+          id: slideId,
           videoId: frame.videoId,
           order: slidesRef.current.length,
           timestampSec: frame.timestampSec,
           createdAt: Date.now(),
-          bestBlob: blob,
-          medianBlob: blob,
+          bestBlob,
+          medianBlob,
           width: frame.width,
           height: frame.height,
           sharpness: 100,
           edgeDensity: 0.05,
           occlusionScore: 1,
-          byteSize: blob.size,
+          byteSize: medianBlob.size,
         };
-        await putSlide(record);
-        setSlides((prev) => [...prev, recordToUi(record)]);
-        if (advancePromise) {
-          await advancePromise;
-        }
+        await insertSlideChronologically(record);
         return;
       }
 
@@ -274,16 +328,15 @@ export function useSlideDeck() {
             rejected: resp.rejected,
           });
         }
-        // Only auto-commit from worker buffer in auto mode (scan commits cleanly via scan-commit)
         if (resp.committed && frame.source === "auto") {
           await commitSlideTransfer(resp.committed);
         }
       }
     },
-    [callCvWorker, commitSlideTransfer, recordToUi, sendToActiveTab],
+    [callCvWorker, commitSlideTransfer, insertSlideChronologically, sendToActiveTab],
   );
 
-  // Hydrate settings, default folder handle, workers, and active video meta on mount
+  // Hydrate settings, purge expired (>24h) exported sessions, init workers & meta
   useEffect(() => {
     const cvWorker = new Worker(new URL("../../workers/cv.worker.ts", import.meta.url), {
       type: "module",
@@ -304,6 +357,11 @@ export function useSlideDeck() {
     pdfWorkerRef.current = pdfWorker;
 
     void (async () => {
+      try {
+        await purgeExpiredExportedSessions();
+      } catch {
+        // Non-fatal cleanup
+      }
       try {
         const saved = await loadSettings();
         setSettings(saved);
@@ -447,7 +505,12 @@ export function useSlideDeck() {
       return;
     }
 
-    if (captureState === "scanning" || captureState === "paused" || captureState === "buffering" || captureState === "narrowing") {
+    if (
+      captureState === "scanning" ||
+      captureState === "paused" ||
+      captureState === "buffering" ||
+      captureState === "narrowing"
+    ) {
       await sendToActiveTab({ type: "SCAN_CANCEL" });
       setCaptureState("idle");
       return;
@@ -466,7 +529,11 @@ export function useSlideDeck() {
     if (captureState === "paused") {
       setCaptureState("scanning");
       await sendToActiveTab({ type: "SCAN_RESUME" });
-    } else if (captureState === "scanning" || captureState === "buffering" || captureState === "narrowing") {
+    } else if (
+      captureState === "scanning" ||
+      captureState === "buffering" ||
+      captureState === "narrowing"
+    ) {
       setCaptureState("paused");
       await sendToActiveTab({ type: "SCAN_PAUSE" });
     }
@@ -502,10 +569,29 @@ export function useSlideDeck() {
       if (!target) return;
       setSlides((prev) => prev.filter((s) => s.id !== id));
       void deleteSlide(id);
+      cvWorkerRef.current?.postMessage({
+        id: nextId("rm"),
+        type: "REMOVE_COMMITTED",
+        dedupeId: id,
+      } satisfies CvWorkerRequest);
       showUndo({ kind: "delete", label: "Removed", deletedSlide: target });
     },
     [showUndo],
   );
+
+  const clearSlides = useCallback(async () => {
+    const activeMeta = metaRef.current;
+    const current = slidesRef.current;
+    current.forEach(revokeSlideUrls);
+    setSlides([]);
+    cvWorkerRef.current?.postMessage({
+      id: nextId("clr"),
+      type: "CLEAR_COMMITTED",
+    } satisfies CvWorkerRequest);
+    if (activeMeta?.videoId) {
+      await purgeVideoSlides(activeMeta.videoId);
+    }
+  }, [revokeSlideUrls]);
 
   const moveSlideOrder = useCallback(
     (fromIndex: number, toIndex: number) => {
@@ -518,7 +604,11 @@ export function useSlideDeck() {
       const next = [...current];
       const [moved] = next.splice(fromIndex, 1);
       next.splice(toIndex, 0, moved);
-      const reindexed = next.map((s, idx) => ({ ...s, order: idx, record: { ...s.record, order: idx } }));
+      const reindexed = next.map((s, idx) => ({
+        ...s,
+        order: idx,
+        record: { ...s.record, order: idx },
+      }));
       setSlides(reindexed);
       void reorderSlides(
         videoId,
@@ -590,14 +680,22 @@ export function useSlideDeck() {
     setExportNote(null);
 
     try {
-      const quality = QUALITY_PRESET_MAP[settingsRef.current.qualityPreset];
+      const preset = settingsRef.current.qualityPreset;
+      const quality = QUALITY_PRESET_MAP[preset];
+      const maxWidth = QUALITY_WIDTH_MAP[preset];
       const prepared: PdfSlideInput[] = [];
+
       for (let idx = 0; idx < currentSlides.length; idx++) {
         const slide = currentSlides[idx];
         const sourceBlob = settingsRef.current.ghostErase
           ? slide.record.medianBlob
           : slide.record.bestBlob;
-        const res = await prepareSlideJpegBytes(sourceBlob, settingsRef.current.filter, quality);
+        const res = await prepareSlideJpegBytes(
+          sourceBlob,
+          settingsRef.current.filter,
+          quality,
+          maxWidth,
+        );
         const buf = new ArrayBuffer(res.jpegBytes.byteLength);
         new Uint8Array(buf).set(res.jpegBytes);
         prepared.push({
@@ -643,24 +741,23 @@ export function useSlideDeck() {
         rawTitle: activeMeta.title,
         pdfBytes,
         overrideHandle,
+        keepSlides: true,
       });
 
-      // Clear local slides immediately after verified purge
-      currentSlides.forEach(revokeSlideUrls);
-      setSlides([]);
-      setOverrideHandle(null);
+      // Keep slides loaded so user can tweak Paper/Gray/Ghost or compression and re-export;
+      // IndexedDB auto-purges exported sessions after 24 hours.
       setExportState("saved");
-      setExportNote(saved.folderName ?? saved.fileName);
+      setExportNote(formatByteSize(saved.byteSize));
 
       window.setTimeout(() => {
         setExportState("idle");
         setExportNote(null);
-      }, 2800);
+      }, 3200);
     } catch {
       setExportState("error");
       window.setTimeout(() => setExportState("idle"), 2800);
     }
-  }, [overrideHandle, revokeSlideUrls]);
+  }, [overrideHandle]);
 
   const totalBytes = useMemo(
     () => slides.reduce((acc, s) => acc + s.byteSize, 0),
@@ -684,6 +781,7 @@ export function useSlideDeck() {
     togglePauseScan,
     grabPrev,
     removeSlide,
+    clearSlides,
     moveSlideOrder,
     performUndo,
     pickDefaultFolder,

@@ -9,13 +9,6 @@ export function computeMeanLuminance(gray: Uint8Array): number {
   return sum / gray.length;
 }
 
-/**
- * Computes the variance of the 3x3 discrete Laplacian kernel:
- *   0   1   0
- *   1  -4   1
- *   0   1   0
- * High values indicate crisp text/strokes; low values indicate motion/focus blur.
- */
 export function computeLaplacianVariance(
   gray: Uint8Array,
   width: number,
@@ -49,11 +42,6 @@ export function computeLaplacianVariance(
   return Math.max(0, sumSq / count - mean * mean);
 }
 
-/**
- * Computes Sobel edge density (fraction of interior pixels with |Gx|+|Gy| > threshold)
- * plus sharp-edge ratio (very strong edges relative to total edges) to separate
- * crisp lecture slides/chalkboards from soft low-text face-cam frames.
- */
 export function computeSobelMetrics(
   gray: Uint8Array,
   width: number,
@@ -131,8 +119,7 @@ export function evaluateFrameQuality(
     rejectReason = "low_text";
   } else if (laplacianVariance < cfg.blurThreshold) {
     rejectReason = "blurry";
-  } else if (sharpEdgeRatio < 0.22 && edgeDensity < 0.06) {
-    // Low sharp-edge ratio with moderate soft gradients is typical of talking-head chatter
+  } else if (sharpEdgeRatio < 0.28 && edgeDensity < 0.08) {
     rejectReason = "chatter";
   }
 

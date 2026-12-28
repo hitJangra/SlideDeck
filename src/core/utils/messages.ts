@@ -2,11 +2,12 @@ import { CvConfig, CvState, FilterMode, FrameQualityMetrics, RejectReason } from
 
 export type CaptureMode = "auto" | "scan";
 
-export type QualityPreset = "compact" | "balanced" | "sharp";
+export type QualityPreset = "ultra" | "compact" | "balanced" | "sharp";
 
 export type ThemeMode = "espresso" | "parchment";
 
 export interface UserSettings {
+  settingsVersion?: number;
   theme: ThemeMode;
   mode: CaptureMode;
   filter: FilterMode;
@@ -18,13 +19,16 @@ export interface UserSettings {
   edgeThreshold: number;
 }
 
+export const CURRENT_SETTINGS_VERSION = 3;
+
 export const DEFAULT_USER_SETTINGS: UserSettings = {
+  settingsVersion: CURRENT_SETTINGS_VERSION,
   theme: "espresso",
   mode: "auto",
   filter: "original",
-  ghostErase: false,
-  scanStepSec: 25,
-  qualityPreset: "balanced",
+  ghostErase: true,
+  scanStepSec: 15,
+  qualityPreset: "compact",
   flipThreshold: 0.35,
   blurThreshold: 35,
   edgeThreshold: 0.022,
@@ -55,6 +59,7 @@ export interface CapturedFramePayload {
   width: number;
   height: number;
   dataUrl: string;
+  bufferDataUrls?: string[];
   grayB64: string;
   grayWidth: 320;
   grayHeight: 180;
@@ -113,10 +118,6 @@ const KNOWN_RUNTIME_TYPES = new Set<RuntimeMessage["type"]>([
   "CAPTURE_ERROR",
 ]);
 
-/**
- * Strict runtime type guard validating incoming chrome.runtime.onMessage payloads
- * before any extension handler acts on them.
- */
 export function isValidRuntimeMessage(value: unknown): value is RuntimeMessage {
   if (!value || typeof value !== "object") return false;
   const obj = value as Record<string, unknown>;
@@ -134,11 +135,19 @@ export function isValidRuntimeMessage(value: unknown): value is RuntimeMessage {
       );
     case "FRAME_CAPTURED": {
       const f = obj.frame as Record<string, unknown> | undefined;
+      if (!f) return false;
+      const isLightweight = f.source === "scan-coarse" || f.source === "scan-probe";
+      const validDataUrl =
+        typeof f.dataUrl === "string" &&
+        (f.dataUrl.startsWith("data:image/") || (isLightweight && f.dataUrl === ""));
+      const validBuffer =
+        f.bufferDataUrls === undefined ||
+        (Array.isArray(f.bufferDataUrls) &&
+          f.bufferDataUrls.every((u) => typeof u === "string" && u.startsWith("data:image/")));
       return Boolean(
-        f &&
-          typeof f.videoId === "string" &&
-          typeof f.dataUrl === "string" &&
-          f.dataUrl.startsWith("data:image/") &&
+        typeof f.videoId === "string" &&
+          validDataUrl &&
+          validBuffer &&
           typeof f.grayB64 === "string" &&
           typeof f.timestampSec === "number",
       );
@@ -155,6 +164,7 @@ export function isValidRuntimeMessage(value: unknown): value is RuntimeMessage {
 }
 
 export interface CommittedSlideTransfer {
+  dedupeId: string;
   videoId: string;
   timestampSec: number;
   bestFrameDataUrl: string;
@@ -180,6 +190,16 @@ export type CvWorkerRequest =
       source: FrameSource;
     }
   | { id: string; type: "ADVANCE_SCAN_ANCHOR" }
+  | {
+      id: string;
+      type: "REGISTER_SLIDE";
+      dedupeId: string;
+      grayB64: string;
+      advanceAnchor: boolean;
+      checkDuplicate: boolean;
+    }
+  | { id: string; type: "REMOVE_COMMITTED"; dedupeId: string }
+  | { id: string; type: "CLEAR_COMMITTED" }
   | { id: string; type: "FLUSH_BUFFER" }
   | {
       id: string;
@@ -210,6 +230,12 @@ export type CvWorkerResponse =
       id: string;
       type: "FLUSH_RESULT";
       committed: CommittedSlideTransfer | null;
+    }
+  | {
+      id: string;
+      type: "REGISTER_RESULT";
+      accepted: boolean;
+      duplicate: boolean;
     }
   | {
       id: string;

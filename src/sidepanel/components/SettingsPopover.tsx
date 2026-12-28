@@ -12,8 +12,9 @@ export function SettingsPopover({ open, settings, onChange, onClose }: SettingsP
   if (!open) return null;
 
   const presets: { id: QualityPreset; label: string }[] = [
-    { id: "compact", label: "Compact" },
-    { id: "balanced", label: "Balanced" },
+    { id: "ultra", label: "Max" },
+    { id: "compact", label: "Med" },
+    { id: "balanced", label: "Low" },
     { id: "sharp", label: "Sharp" },
   ];
 
@@ -44,8 +45,8 @@ export function SettingsPopover({ open, settings, onChange, onClose }: SettingsP
       </div>
 
       <div className="grid grid-cols-[72px_1fr] items-center gap-x-2 gap-y-2 text-[11px]">
-        {/* Quality preset */}
-        <span style={{ color: "var(--sd-muted)" }}>Quality</span>
+        {/* Compression preset */}
+        <span style={{ color: "var(--sd-muted)" }}>Compress</span>
         <div
           className="flex h-6 rounded border p-0.5"
           style={{
@@ -77,7 +78,7 @@ export function SettingsPopover({ open, settings, onChange, onClose }: SettingsP
         <div className="flex items-center gap-2">
           <input
             type="range"
-            min={10}
+            min={5}
             max={60}
             step={5}
             value={settings.scanStepSec}

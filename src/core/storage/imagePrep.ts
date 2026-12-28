@@ -1,4 +1,5 @@
-import { applyFilterToRgba, computeTemporalMedianRgba, FilterMode } from "../cv";
+import { applyFilterToRgba, FilterMode } from "../cv";
+import { compositeCleanSlideRgba } from "../cv/occlusion";
 import { MAX_SLIDE_WIDTH } from "../pdf/types";
 
 export function dataUrlToBlob(dataUrl: string): Blob {
@@ -55,8 +56,9 @@ function computeTargetDimensions(
 }
 
 /**
- * Computes the pixel-wise temporal median JPEG blob across multiple candidate frame dataURLs.
- * Used at slide-commit time so Ghost-Erase is instantaneous at export time.
+ * Composites chronologically ordered candidate frames into a single teacher-erased
+ * JPEG blob using Board-Aware Latest-Unoccluded stitching (preserving all printed
+ * text and the teacher's latest handwritten notes while erasing the teacher).
  */
 export async function computeMedianFrameBlob(
   frameDataUrls: string[],
@@ -64,7 +66,7 @@ export async function computeMedianFrameBlob(
   jpegQuality = 0.86,
 ): Promise<Blob> {
   if (frameDataUrls.length === 0) {
-    throw new Error("Cannot compute median of empty frame list.");
+    throw new Error("Cannot compute composite of empty frame list.");
   }
   if (frameDataUrls.length === 1) {
     return dataUrlToBlob(frameDataUrls[0]);
@@ -91,13 +93,13 @@ export async function computeMedianFrameBlob(
       rgbaFrames.push(new Uint8ClampedArray(data));
     }
 
-    const medianRgba = computeTemporalMedianRgba(rgbaFrames);
-    const imgData = new ImageData(new Uint8ClampedArray(medianRgba), width, height);
+    const cleanRgba = compositeCleanSlideRgba(rgbaFrames, width, height);
+    const imgData = new ImageData(new Uint8ClampedArray(cleanRgba), width, height);
     ctx.putImageData(imgData, 0, 0);
 
     return await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
-        (blob) => (blob ? resolve(blob) : reject(new Error("Median JPEG encoding failed."))),
+        (blob) => (blob ? resolve(blob) : reject(new Error("Composite JPEG encoding failed."))),
         "image/jpeg",
         jpegQuality,
       );
@@ -107,10 +109,6 @@ export async function computeMedianFrameBlob(
   }
 }
 
-/**
- * Resizes a slide blob (max 1600px wide), applies the active filter
- * (Original / Paper / Gray), and encodes compressed JPEG bytes for pdf-lib.
- */
 export async function prepareSlideJpegBytes(
   blob: Blob,
   filter: FilterMode,

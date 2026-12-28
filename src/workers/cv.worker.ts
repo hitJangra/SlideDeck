@@ -6,6 +6,7 @@ import {
   scoreAndSelectCleanestFrame,
   SlideCvPipeline,
 } from "../core/cv";
+import { computeBlockDHashes } from "../core/cv/dhash";
 import {
   CommittedSlideTransfer,
   CvWorkerRequest,
@@ -16,6 +17,7 @@ const pipeline = new SlideCvPipeline();
 
 function toTransfer(slide: CommittedSlide): CommittedSlideTransfer {
   return {
+    dedupeId: slide.dedupeId,
     videoId: slide.videoId,
     timestampSec: slide.timestampSec,
     bestFrameDataUrl: slide.bestFrame.frameDataUrl ?? "",
@@ -75,6 +77,30 @@ self.onmessage = (event: MessageEvent<CvWorkerRequest>) => {
       }
       case "ADVANCE_SCAN_ANCHOR": {
         pipeline.advanceScanAnchor();
+        post({ id: req.id, type: "ACK" });
+        return;
+      }
+      case "REGISTER_SLIDE": {
+        if (req.advanceAnchor) {
+          pipeline.advanceScanAnchor();
+        }
+        const gray = decodeGrayBase64(req.grayB64);
+        const hashes = computeBlockDHashes(gray, CV_WIDTH, CV_HEIGHT);
+        if (req.checkDuplicate && pipeline.isDuplicate(hashes)) {
+          post({ id: req.id, type: "REGISTER_RESULT", accepted: false, duplicate: true });
+          return;
+        }
+        pipeline.registerCommitted(req.dedupeId, hashes);
+        post({ id: req.id, type: "REGISTER_RESULT", accepted: true, duplicate: false });
+        return;
+      }
+      case "REMOVE_COMMITTED": {
+        pipeline.removeCommitted(req.dedupeId);
+        post({ id: req.id, type: "ACK" });
+        return;
+      }
+      case "CLEAR_COMMITTED": {
+        pipeline.clearCommitted();
         post({ id: req.id, type: "ACK" });
         return;
       }

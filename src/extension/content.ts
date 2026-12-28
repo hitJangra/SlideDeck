@@ -13,14 +13,22 @@ const AUTO_POLL_MS = 1500;
 const RING_POLL_MS = 1000;
 const RING_MAX_FRAMES = 15;
 const SEEK_TIMEOUT_MS = 6000;
-const BINARY_SEARCH_STEPS = 4;
+const BINARY_SEARCH_STEPS = 2;
 const MAX_CAPTURE_WIDTH = 1600;
 const CAPTURE_JPEG_QUALITY = 0.88;
+const SCAN_MAX_CACHED_FRAMES = 5;
+const SCAN_CACHE_MAX_WIDTH = 1280;
+const SCAN_CACHE_JPEG_QUALITY = 0.82;
 
 interface RingEntry {
   timestampSec: number;
   capturedAtMs: number;
   frame: CapturedFramePayload;
+}
+
+interface CachedScanBitmap {
+  timestampSec: number;
+  bitmap: ImageBitmap;
 }
 
 // Reused canvases with willReadFrequently to avoid GPU->CPU stall churn
@@ -32,6 +40,9 @@ const grayCtx = grayCanvas.getContext("2d", { willReadFrequently: true });
 const fullCanvas = document.createElement("canvas");
 const fullCtx = fullCanvas.getContext("2d", { willReadFrequently: true });
 
+const cacheCanvas = document.createElement("canvas");
+const cacheCtx = cacheCanvas.getContext("2d", { willReadFrequently: true });
+
 let autoTimer: number | null = null;
 let ringTimer: number | null = null;
 const ringBuffer = new RingBuffer<RingEntry>(RING_MAX_FRAMES);
@@ -42,7 +53,7 @@ let lastGrabAtMs = 0;
 let scanAbort: AbortController | null = null;
 let scanPaused = false;
 let scanResumeResolvers: (() => void)[] = [];
-let pendingAcks = new Map<string, (ack: { isBoundary: boolean; rejected: boolean }) => void>();
+const pendingAcks = new Map<string, (ack: { isBoundary: boolean; rejected: boolean }) => void>();
 let probeCounter = 0;
 
 function isAdPlaying(): boolean {
@@ -81,29 +92,38 @@ function emitMessage(msg: RuntimeMessage): void {
   }
 }
 
-function captureFrame(source: FrameSource, probeId?: string): CapturedFramePayload | null {
+function captureFrame(
+  source: FrameSource,
+  probeId?: string,
+  includeDataUrl = true,
+  bufferDataUrls?: string[],
+): CapturedFramePayload | null {
   const videoId = extractYouTubeVideoId(location.href);
   const video = getVideoElement();
   if (!videoId || !video || !grayCtx || !fullCtx) return null;
   if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return null;
 
-  // 1) Low-res 320x180 grayscale buffer for CV
   try {
+    // 1) Low-res 320x180 grayscale buffer for CV
     grayCtx.drawImage(video, 0, 0, CV_WIDTH, CV_HEIGHT);
     const imgData = grayCtx.getImageData(0, 0, CV_WIDTH, CV_HEIGHT);
     const gray = rgbaToGrayDownscaled(imgData.data, CV_WIDTH, CV_HEIGHT, CV_WIDTH, CV_HEIGHT);
     const grayB64 = encodeGrayBase64(gray);
 
-    // 2) Full-res capped JPEG snapshot (max 1600px wide)
+    // 2) Full-res JPEG snapshot only when needed (skipped on scan-coarse & scan-probe for speed)
     const scale = video.videoWidth > MAX_CAPTURE_WIDTH ? MAX_CAPTURE_WIDTH / video.videoWidth : 1;
     const width = Math.max(1, Math.round(video.videoWidth * scale));
     const height = Math.max(1, Math.round(video.videoHeight * scale));
-    if (fullCanvas.width !== width || fullCanvas.height !== height) {
-      fullCanvas.width = width;
-      fullCanvas.height = height;
+    let dataUrl = "";
+
+    if (includeDataUrl) {
+      if (fullCanvas.width !== width || fullCanvas.height !== height) {
+        fullCanvas.width = width;
+        fullCanvas.height = height;
+      }
+      fullCtx.drawImage(video, 0, 0, width, height);
+      dataUrl = fullCanvas.toDataURL("image/jpeg", CAPTURE_JPEG_QUALITY);
     }
-    fullCtx.drawImage(video, 0, 0, width, height);
-    const dataUrl = fullCanvas.toDataURL("image/jpeg", CAPTURE_JPEG_QUALITY);
 
     return {
       videoId,
@@ -113,6 +133,7 @@ function captureFrame(source: FrameSource, probeId?: string): CapturedFramePaylo
       width,
       height,
       dataUrl,
+      bufferDataUrls,
       grayB64,
       grayWidth: 320,
       grayHeight: 180,
@@ -122,6 +143,86 @@ function captureFrame(source: FrameSource, probeId?: string): CapturedFramePaylo
   } catch {
     return null;
   }
+}
+
+async function captureScanBitmap(video: HTMLVideoElement): Promise<CachedScanBitmap | null> {
+  if (!cacheCtx || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+    return null;
+  }
+  try {
+    const scale =
+      video.videoWidth > SCAN_CACHE_MAX_WIDTH ? SCAN_CACHE_MAX_WIDTH / video.videoWidth : 1;
+    const width = Math.max(1, Math.round(video.videoWidth * scale));
+    const height = Math.max(1, Math.round(video.videoHeight * scale));
+    if (cacheCanvas.width !== width || cacheCanvas.height !== height) {
+      cacheCanvas.width = width;
+      cacheCanvas.height = height;
+    }
+    cacheCtx.drawImage(video, 0, 0, width, height);
+    const bitmap = await createImageBitmap(cacheCanvas);
+    return { timestampSec: video.currentTime, bitmap };
+  } catch {
+    return null;
+  }
+}
+
+function pushCachedBitmap(list: CachedScanBitmap[], entry: CachedScanBitmap): void {
+  const existingIdx = list.findIndex((e) => Math.abs(e.timestampSec - entry.timestampSec) < 0.75);
+  if (existingIdx !== -1) {
+    list[existingIdx].bitmap.close();
+    list[existingIdx] = entry;
+    return;
+  }
+
+  list.push(entry);
+  list.sort((a, b) => a.timestampSec - b.timestampSec);
+
+  if (list.length <= SCAN_MAX_CACHED_FRAMES) return;
+
+  // Keep earliest & latest frames; evict interior frame with tightest spacing
+  let evictIdx = 1;
+  let minSpan = Infinity;
+  for (let i = 1; i < list.length - 1; i++) {
+    const span = list[i + 1].timestampSec - list[i - 1].timestampSec;
+    if (span < minSpan) {
+      minSpan = span;
+      evictIdx = i;
+    }
+  }
+  list[evictIdx].bitmap.close();
+  list.splice(evictIdx, 1);
+}
+
+function buildBufferDataUrls(
+  cached: CachedScanBitmap[],
+  commitDataUrl: string,
+  commitTs: number,
+): string[] | undefined {
+  if (!cacheCtx || cached.length === 0) return undefined;
+  const sorted = [...cached].sort((a, b) => a.timestampSec - b.timestampSec);
+  const urls: string[] = [];
+
+  for (const item of sorted) {
+    if (Math.abs(item.timestampSec - commitTs) <= 0.75) {
+      continue;
+    }
+    if (cacheCanvas.width !== item.bitmap.width || cacheCanvas.height !== item.bitmap.height) {
+      cacheCanvas.width = item.bitmap.width;
+      cacheCanvas.height = item.bitmap.height;
+    }
+    cacheCtx.drawImage(item.bitmap, 0, 0);
+    urls.push(cacheCanvas.toDataURL("image/jpeg", SCAN_CACHE_JPEG_QUALITY));
+  }
+
+  urls.push(commitDataUrl);
+  return urls.length >= 2 ? urls : undefined;
+}
+
+function closeCachedBitmaps(list: CachedScanBitmap[]): void {
+  for (const item of list) {
+    item.bitmap.close();
+  }
+  list.length = 0;
 }
 
 function startRingBuffer(): void {
@@ -154,7 +255,6 @@ function grabPreviousCleanFrame(): void {
   lastGrabAtMs = nowMs;
 
   if (ringBuffer.length === 0) {
-    // Fallback: grab current frame if ring buffer hasn't accumulated yet
     const immediate = captureFrame("time-machine");
     if (!immediate) {
       emitMessage({ type: "GRAB_PREV_EMPTY" });
@@ -164,14 +264,12 @@ function grabPreviousCleanFrame(): void {
     return;
   }
 
-  // Prefer the 3–10s ago window so the user grabs before the teacher walked in / page flipped
   const windowFrames = ringBuffer.filter((e) => {
     const ageSec = (nowMs - e.capturedAtMs) / 1000;
     return ageSec >= 3 && ageSec <= 10;
   });
 
   const pool = windowFrames.length > 0 ? windowFrames : ringBuffer.toArray();
-  // Pick the midpoint of the window (typically ~6s back) for crisp pre-flip stability
   const chosen = pool[Math.floor(pool.length / 2)];
   emitMessage({
     type: "FRAME_CAPTURED",
@@ -306,7 +404,9 @@ async function runBinarySearchScan(stepSec: number): Promise<void> {
   const originalTime = video.currentTime;
   const duration = video.duration;
   const scanEnd = Math.max(0, duration - 1.5);
-  const safeStep = Math.max(5, Math.min(120, Math.round(stepSec || 25)));
+  const safeStep = Math.max(5, Math.min(120, Math.round(stepSec || 15)));
+
+  const slideBitmaps: CachedScanBitmap[] = [];
 
   video.pause();
 
@@ -315,8 +415,16 @@ async function runBinarySearchScan(stepSec: number): Promise<void> {
     const anchorOk = await seekWithTimeout(video, tPrev, signal);
     if (signal.aborted) return;
     if (anchorOk) {
-      const anchor = captureFrame("scan-coarse");
-      if (anchor) emitMessage({ type: "FRAME_CAPTURED", frame: anchor });
+      const initProbeId = `p_${++probeCounter}`;
+      const anchor = captureFrame("scan-coarse", initProbeId, false);
+      if (anchor) {
+        emitMessage({ type: "FRAME_CAPTURED", frame: anchor });
+        const initAck = await waitForAck(initProbeId, signal);
+        if (!signal.aborted && !initAck.rejected) {
+          const bmp = await captureScanBitmap(video);
+          if (bmp) pushCachedBitmap(slideBitmaps, bmp);
+        }
+      }
     }
 
     let tCurr = Math.min(safeStep, scanEnd);
@@ -346,23 +454,46 @@ async function runBinarySearchScan(stepSec: number): Promise<void> {
       }
 
       if (!seeked) {
-        // Buffering stall after retries — advance politely without crashing
         tPrev = tCurr;
         if (tCurr >= scanEnd) break;
         tCurr = Math.min(tCurr + safeStep, scanEnd);
         continue;
       }
 
-      const probeId = `p_${++probeCounter}`;
-      const frame = captureFrame("scan-coarse", probeId);
+      let probeId = `p_${++probeCounter}`;
+      let frame = captureFrame("scan-coarse", probeId, false);
+      let ack = { isBoundary: false, rejected: true };
+
       if (frame) {
         emitMessage({ type: "FRAME_CAPTURED", frame });
-        const ack = await waitForAck(probeId, signal);
+        ack = await waitForAck(probeId, signal);
         if (signal.aborted) break;
 
-        if (ack.isBoundary) {
+        // If coarse seek landed on a brief scroll/blur/close-up, retry +2s once so MCQs aren't missed
+        if (ack.rejected && tCurr + 2 < scanEnd) {
+          const retryOk = await seekWithTimeout(video, tCurr + 2, signal);
+          if (retryOk && !signal.aborted) {
+            probeId = `p_${++probeCounter}`;
+            frame = captureFrame("scan-coarse", probeId, false);
+            if (frame) {
+              emitMessage({ type: "FRAME_CAPTURED", frame });
+              ack = await waitForAck(probeId, signal);
+              if (signal.aborted) break;
+            }
+          }
+        }
+      }
+
+      if (!ack.rejected && !ack.isBoundary) {
+        // Same slide, clean view: cache lightweight bitmap in RAM for zero-extra-seek teacher removal
+        const bmp = await captureScanBitmap(video);
+        if (bmp) pushCachedBitmap(slideBitmaps, bmp);
+      } else if (ack.isBoundary) {
+        // Save the newly flipped slide's first bitmap before seeking back to commit the old slide
+        const nextSlideBitmap = await captureScanBitmap(video);
+        try {
+          let commitTs = tPrev;
           if (tCurr - tPrev > 2) {
-            // 4-step Binary Search to pinpoint exact last clean second before flip
             let lo = tPrev;
             let hi = tCurr;
             emitMessage({
@@ -380,30 +511,46 @@ async function runBinarySearchScan(stepSec: number): Promise<void> {
               if (!ok || signal.aborted) continue;
 
               const bsId = `bs_${++probeCounter}`;
-              const midFrame = captureFrame("scan-probe", bsId);
+              const midFrame = captureFrame("scan-probe", bsId, false);
               if (!midFrame) continue;
               emitMessage({ type: "FRAME_CAPTURED", frame: midFrame });
               const midAck = await waitForAck(bsId, signal);
-              if (midAck.isBoundary) {
+              if (midAck.isBoundary || midAck.rejected) {
                 hi = mid;
               } else {
                 lo = mid;
+                const midBmp = await captureScanBitmap(video);
+                if (midBmp) pushCachedBitmap(slideBitmaps, midBmp);
               }
             }
+            commitTs = lo;
+          }
 
-            if (!signal.aborted) {
-              const finalOk = await seekWithTimeout(video, lo, signal);
-              if (finalOk && !signal.aborted) {
-                const commitFrame = captureFrame("scan-commit");
-                if (commitFrame) emitMessage({ type: "FRAME_CAPTURED", frame: commitFrame });
+          if (!signal.aborted) {
+            const commitOk = await seekWithTimeout(video, commitTs, signal);
+            if (commitOk && !signal.aborted) {
+              const rawCommit = captureFrame("scan-commit", undefined, true);
+              if (rawCommit) {
+                const bufferDataUrls = buildBufferDataUrls(
+                  slideBitmaps,
+                  rawCommit.dataUrl,
+                  rawCommit.timestampSec,
+                );
+                emitMessage({
+                  type: "FRAME_CAPTURED",
+                  frame: { ...rawCommit, bufferDataUrls },
+                });
               }
             }
-          } else if (!signal.aborted) {
-            // Gap <= 2s: seek back to tPrev to commit the old slide before advancing anchor to tCurr
-            const prevOk = await seekWithTimeout(video, tPrev, signal);
-            if (prevOk && !signal.aborted) {
-              const commitFrame = captureFrame("scan-commit");
-              if (commitFrame) emitMessage({ type: "FRAME_CAPTURED", frame: commitFrame });
+          }
+        } finally {
+          // Reset cache for the new slide and seed it with the already-captured flip frame
+          closeCachedBitmaps(slideBitmaps);
+          if (nextSlideBitmap) {
+            if (signal.aborted) {
+              nextSlideBitmap.bitmap.close();
+            } else {
+              pushCachedBitmap(slideBitmaps, nextSlideBitmap);
             }
           }
         }
@@ -419,8 +566,18 @@ async function runBinarySearchScan(stepSec: number): Promise<void> {
     } else {
       const finalOk = await seekWithTimeout(video, scanEnd, signal);
       if (finalOk && !signal.aborted) {
-        const finalFrame = captureFrame("scan-commit");
-        if (finalFrame) emitMessage({ type: "FRAME_CAPTURED", frame: finalFrame });
+        const rawFinal = captureFrame("scan-commit", undefined, true);
+        if (rawFinal) {
+          const bufferDataUrls = buildBufferDataUrls(
+            slideBitmaps,
+            rawFinal.dataUrl,
+            rawFinal.timestampSec,
+          );
+          emitMessage({
+            type: "FRAME_CAPTURED",
+            frame: { ...rawFinal, bufferDataUrls },
+          });
+        }
       }
       emitMessage({
         type: "SCAN_COMPLETE",
@@ -429,6 +586,7 @@ async function runBinarySearchScan(stepSec: number): Promise<void> {
       });
     }
   } finally {
+    closeCachedBitmaps(slideBitmaps);
     scanAbort = null;
     scanPaused = false;
     pendingAcks.clear();

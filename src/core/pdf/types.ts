@@ -3,9 +3,17 @@ import { QualityPreset } from "../utils/messages";
 export const MAX_SLIDE_WIDTH = 1600;
 
 export const QUALITY_PRESET_MAP: Record<QualityPreset, number> = {
-  compact: 0.65,
-  balanced: 0.78,
-  sharp: 0.9,
+  ultra: 0.48,
+  compact: 0.64,
+  balanced: 0.76,
+  sharp: 0.88,
+};
+
+export const QUALITY_WIDTH_MAP: Record<QualityPreset, number> = {
+  ultra: 960,
+  compact: 1200,
+  balanced: 1440,
+  sharp: 1600,
 };
 
 export interface PdfSlideRecord {

@@ -1,5 +1,5 @@
 import { toPdfFileName } from "../utils/filename";
-import { getDirectoryHandle, purgeVideoSlides } from "./db";
+import { getDirectoryHandle, markSessionExported, purgeVideoSlides } from "./db";
 import { verifyFolderPermission, writePdfToFolder } from "./folder";
 
 export interface SavePdfOptions {
@@ -7,6 +7,7 @@ export interface SavePdfOptions {
   rawTitle: string;
   pdfBytes: Uint8Array;
   overrideHandle?: FileSystemDirectoryHandle | null;
+  keepSlides?: boolean;
 }
 
 export interface SavePdfResult {
@@ -36,7 +37,6 @@ function downloadViaChromeDownloads(fileName: string, pdfBytes: Uint8Array): Pro
         saveAs: false,
       },
       (downloadId) => {
-        // Defer revoke so Chrome finishes initiating the download stream
         setTimeout(() => URL.revokeObjectURL(url), 10_000);
         const err = chrome.runtime?.lastError;
         if (err) {
@@ -56,7 +56,8 @@ function downloadViaChromeDownloads(fileName: string, pdfBytes: Uint8Array): Pro
 /**
  * Persists the final PDF via File System Access API (override or saved default folder),
  * falling back to chrome.downloads (`SlideDeck/<Clean_Title>.pdf`) if unset or denied.
- * Immediately purges IndexedDB candidate slide blobs once export succeeds.
+ * When keepSlides is true, stamps exportedAt so slides remain editable for re-export and
+ * auto-purge after 24 hours; otherwise purges immediately.
  */
 export async function savePdfAndPurge(options: SavePdfOptions): Promise<SavePdfResult> {
   const fileName = toPdfFileName(options.rawTitle);
@@ -83,7 +84,6 @@ export async function savePdfAndPurge(options: SavePdfOptions): Promise<SavePdfR
         folderName = targetHandle.name;
       }
     } catch {
-      // Permission revoked or folder moved — fall back cleanly to chrome.downloads
       method = "download";
       folderName = undefined;
     }
@@ -93,8 +93,12 @@ export async function savePdfAndPurge(options: SavePdfOptions): Promise<SavePdfR
     await downloadViaChromeDownloads(fileName, options.pdfBytes);
   }
 
-  // Zero-clutter guarantee: purge IndexedDB blobs immediately after successful export
-  const purgedCount = await purgeVideoSlides(options.videoId);
+  let purgedCount = 0;
+  if (options.keepSlides) {
+    await markSessionExported(options.videoId);
+  } else {
+    purgedCount = await purgeVideoSlides(options.videoId);
+  }
 
   return {
     method,

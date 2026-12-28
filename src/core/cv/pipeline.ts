@@ -1,4 +1,4 @@
-import { compareBlockDHashes, computeBlockDHashes } from "./dhash";
+import { compareBlockDHashes, computeBlockDHashes, isDuplicateSlide } from "./dhash";
 import { scoreAndSelectCleanestFrame } from "./occlusion";
 import { evaluateFrameQuality } from "./quality";
 import {
@@ -8,17 +8,23 @@ import {
   DEFAULT_CV_CONFIG,
   PipelineFrameInput,
   PipelineStepResult,
+  TOTAL_BLOCKS,
 } from "./types";
 
+let dedupeSeq = 0;
+
 /**
- * Stateful deterministic CV engine implementing the SlideDeck state machine:
- *   idle -> sampling -> quality_check -> (rejected | additive_writing | page_flip)
- *        -> candidate_buffer -> occlusion_scoring -> committed
+ * Stateful deterministic CV engine:
+ *   quality check -> board-aware occluder masking -> motion-masked boundary check
+ *   -> slide-wide diverse frame buffer -> stability gate -> dedupe -> committed
  */
 export class SlideCvPipeline {
   private config: CvConfig;
   private anchorHashes: BlockHash[] | null = null;
   private pendingAnchorHashes: BlockHash[] | null = null;
+  private prevAutoHashes: BlockHash[] | null = null;
+  private motionHeat = new Float32Array(TOTAL_BLOCKS);
+  private committedHashes: { id: string; hashes: BlockHash[] }[] = [];
   private activeVideoId: string | null = null;
   private buffer: PipelineFrameInput[] = [];
 
@@ -41,25 +47,83 @@ export class SlideCvPipeline {
   reset(): void {
     this.anchorHashes = null;
     this.pendingAnchorHashes = null;
+    this.prevAutoHashes = null;
+    this.motionHeat.fill(0);
+    this.committedHashes = [];
     this.activeVideoId = null;
     this.buffer = [];
   }
 
-  /**
-   * Advances the scan anchor to the boundary frame recorded during the last coarse scan step
-   * and clears the rolling buffer. Called after committing the previous slide during Fast-Scan.
-   */
+  clearCommitted(): void {
+    this.committedHashes = [];
+  }
+
+  isDuplicate(hashes: BlockHash[]): boolean {
+    for (let i = 0; i < this.committedHashes.length; i++) {
+      if (
+        isDuplicateSlide(this.committedHashes[i].hashes, hashes, {
+          dedupeThreshold: this.config.dedupeThreshold,
+          blockHammingThreshold: this.config.blockHammingThreshold,
+          blockMeanThreshold: this.config.blockMeanThreshold,
+        })
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  registerCommitted(id: string, hashes: BlockHash[]): void {
+    this.committedHashes.push({ id, hashes });
+  }
+
+  removeCommitted(id: string): void {
+    this.committedHashes = this.committedHashes.filter((c) => c.id !== id);
+  }
+
   advanceScanAnchor(): void {
     this.anchorHashes = this.pendingAnchorHashes;
     this.pendingAnchorHashes = null;
+    this.prevAutoHashes = null;
+    this.motionHeat.fill(0);
     this.buffer = [];
   }
 
-  /**
-   * Evaluates a single frame against the quality filter and current anchor hashes.
-   */
+  private buildMotionIgnoreMask(): Uint8Array | undefined {
+    let anyMasked = false;
+    const mask = new Uint8Array(TOTAL_BLOCKS);
+    for (let i = 0; i < TOTAL_BLOCKS; i++) {
+      if (this.motionHeat[i] >= 2.0) {
+        mask[i] = 1;
+        anyMasked = true;
+      }
+    }
+    return anyMasked ? mask : undefined;
+  }
+
+  private updateMotionHeat(currHashes: BlockHash[]): void {
+    if (!this.prevAutoHashes) {
+      this.prevAutoHashes = currHashes;
+      return;
+    }
+    const delta = compareBlockDHashes(this.prevAutoHashes, currHashes, {
+      flipThreshold: 1,
+      blockHammingThreshold: 10,
+      blockMeanThreshold: 14,
+      varDeltaThreshold: 14,
+      ignoreOccluded: false,
+    });
+    for (let i = 0; i < TOTAL_BLOCKS; i++) {
+      if (delta.changedMask[i] === 1) {
+        this.motionHeat[i] = Math.min(6, this.motionHeat[i] + 1);
+      } else {
+        this.motionHeat[i] = Math.max(0, this.motionHeat[i] - 0.35);
+      }
+    }
+    this.prevAutoHashes = currHashes;
+  }
+
   processFrame(frame: PipelineFrameInput): PipelineStepResult {
-    // Reset cleanly if switching to a different lecture video
     if (this.activeVideoId && this.activeVideoId !== frame.videoId) {
       this.reset();
     }
@@ -86,6 +150,23 @@ export class SlideCvPipeline {
 
     const currHashes = computeBlockDHashes(frame.gray, frame.width, frame.height);
 
+    // Reject extreme foreground occlusion (e.g. teacher blocking >62% of the board close-up)
+    let occCount = 0;
+    for (let i = 0; i < currHashes.length; i++) {
+      if (currHashes[i].occluded) occCount++;
+    }
+    if (currHashes.length > 0 && occCount / currHashes.length > 0.62) {
+      return {
+        state: "rejected",
+        isBoundary: false,
+        rejected: true,
+        rejectReason: "chatter",
+        blockDiffRatio: 0,
+        metrics: { ...metrics, accepted: false, rejectReason: "chatter" },
+        bufferLength: this.buffer.length,
+      };
+    }
+
     // Read-only binary-search probe: never mutate anchors or buffer, never commit
     if (frame.source === "scan-probe") {
       if (!this.anchorHashes) {
@@ -102,6 +183,7 @@ export class SlideCvPipeline {
         flipThreshold: this.config.flipThreshold,
         blockHammingThreshold: this.config.blockHammingThreshold,
         blockMeanThreshold: this.config.blockMeanThreshold,
+        ignoreOccluded: true,
       });
       return {
         state: probeBoundary.isBoundary ? "page_flip" : "additive_writing",
@@ -113,12 +195,12 @@ export class SlideCvPipeline {
       };
     }
 
-    // Seed buffer with first clean frame.
-    // For coarse Fast-Scan steps, only seed when anchorHashes is null so a freshly
-    // advanced anchor (with an intentionally empty buffer) is never overwritten.
+    // Seed buffer with first clean frame
     if (!this.anchorHashes || (frame.source !== "scan-coarse" && this.buffer.length === 0)) {
       this.anchorHashes = currHashes;
       this.pendingAnchorHashes = null;
+      this.prevAutoHashes = frame.source === "auto" ? currHashes : null;
+      this.motionHeat.fill(0);
       this.buffer = [frame];
       return {
         state: "sampling",
@@ -130,19 +212,22 @@ export class SlideCvPipeline {
       };
     }
 
+    const isAuto = !frame.source || frame.source === "auto";
+    const ignoreMask = isAuto ? this.buildMotionIgnoreMask() : undefined;
+
     const boundary = compareBlockDHashes(this.anchorHashes, currHashes, {
       flipThreshold: this.config.flipThreshold,
       blockHammingThreshold: this.config.blockHammingThreshold,
       blockMeanThreshold: this.config.blockMeanThreshold,
+      ignoreMask,
+      ignoreOccluded: true,
     });
 
     if (!boundary.isBoundary) {
-      // Additive writing / minor motion on the same slide: keep waiting & update rolling buffer
+      if (isAuto) {
+        this.updateMotionHeat(currHashes);
+      }
       this.pushToBuffer(frame);
-      // Gently advance anchor on latest clean frame only for small edits?
-      // Keeping the initial slide anchor guarantees cumulative additive strokes vs full clear are compared properly.
-      // Wait: if someone gradually fills an entire blackboard over 3 minutes, keeping anchor fixed prevents
-      // losing the slide until clear, and if it crosses 35% it commits the filled state cleanly!
       return {
         state: "additive_writing",
         isBoundary: false,
@@ -153,8 +238,7 @@ export class SlideCvPipeline {
       };
     }
 
-    // Fast-Scan coarse boundary: stash candidate anchor without mutating anchorHashes or buffer,
-    // so subsequent binary-search scan-probe frames compare against the old slide's anchor.
+    // Fast-Scan coarse boundary: stash candidate anchor without mutating anchorHashes or buffer
     if (frame.source === "scan-coarse") {
       this.pendingAnchorHashes = currHashes;
       return {
@@ -167,11 +251,26 @@ export class SlideCvPipeline {
       };
     }
 
-    // Page flip detected: commit the rolling buffer of the completed slide
-    const committed = this.commitCurrentBuffer();
+    // Auto page flip detected: require stability gate so 1-frame dissolves/scrolls are skipped
+    let committed: CommittedSlide | undefined;
+    if (this.buffer.length >= this.config.minStableFrames) {
+      const candidate = this.commitCurrentBuffer();
+      const bestHashes = computeBlockDHashes(
+        candidate.bestFrame.gray,
+        candidate.bestFrame.width,
+        candidate.bestFrame.height,
+      );
+      if (!this.isDuplicate(bestHashes)) {
+        this.registerCommitted(candidate.dedupeId, bestHashes);
+        committed = candidate;
+      }
+    }
 
-    // Seed new slide buffer with the flip frame
     this.anchorHashes = currHashes;
+    this.prevAutoHashes = currHashes;
+    for (let i = 0; i < TOTAL_BLOCKS; i++) {
+      this.motionHeat[i] *= 0.5;
+    }
     this.buffer = [frame];
 
     return {
@@ -185,39 +284,55 @@ export class SlideCvPipeline {
     };
   }
 
-  /**
-   * Flushes the remaining rolling buffer (e.g. on Stop, video end, or forced commit).
-   */
   flush(): CommittedSlide | null {
     if (this.buffer.length === 0) return null;
-    const committed = this.commitCurrentBuffer();
+    const candidate = this.commitCurrentBuffer();
+    const bestHashes = computeBlockDHashes(
+      candidate.bestFrame.gray,
+      candidate.bestFrame.width,
+      candidate.bestFrame.height,
+    );
     this.anchorHashes = null;
+    this.prevAutoHashes = null;
+    this.motionHeat.fill(0);
     this.buffer = [];
-    return committed;
+
+    if (this.isDuplicate(bestHashes)) {
+      return null;
+    }
+    this.registerCommitted(candidate.dedupeId, bestHashes);
+    return candidate;
   }
 
+  /**
+   * Maintains a slide-wide diverse buffer (earliest + evenly spaced + latest frames)
+   * so teacher removal sees the teacher in multiple positions across the entire slide.
+   */
   private pushToBuffer(frame: PipelineFrameInput): void {
-    // If the user rewound the video significantly, reset buffer instead of mixing past & future frames
     if (
       this.buffer.length > 0 &&
       frame.timestampSec < this.buffer[this.buffer.length - 1].timestampSec - 2
     ) {
       this.buffer = [frame];
+      this.motionHeat.fill(0);
       return;
     }
     this.buffer.push(frame);
-    // Keep frames within the trailing bufferWindowSec window
-    const latestTs = frame.timestampSec;
-    const pruned = this.buffer.filter(
-      (f) => latestTs - f.timestampSec <= this.config.bufferWindowSec,
-    );
-    // Ensure we always retain at least the newest frame, capped at maxBufferFrames
-    const bounded = pruned.length > 0 ? pruned : [frame];
-    if (bounded.length > this.config.maxBufferFrames) {
-      this.buffer = bounded.slice(bounded.length - this.config.maxBufferFrames);
-    } else {
-      this.buffer = bounded;
+    if (this.buffer.length <= this.config.maxBufferFrames) {
+      return;
     }
+    // Always preserve index 0 (early clean view) and last index (latest annotations);
+    // evict the interior frame with the smallest time span to its neighbors.
+    let evictIdx = 1;
+    let minSpan = Infinity;
+    for (let i = 1; i < this.buffer.length - 1; i++) {
+      const span = this.buffer[i + 1].timestampSec - this.buffer[i - 1].timestampSec;
+      if (span < minSpan) {
+        minSpan = span;
+        evictIdx = i;
+      }
+    }
+    this.buffer.splice(evictIdx, 1);
   }
 
   private commitCurrentBuffer(): CommittedSlide {
@@ -235,6 +350,7 @@ export class SlideCvPipeline {
     );
 
     return {
+      dedupeId: `dk_${Date.now()}_${++dedupeSeq}`,
       videoId: bestFrame.videoId,
       timestampSec: bestFrame.timestampSec,
       bestFrameIndex: selection.bestIndex,

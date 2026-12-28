@@ -64,6 +64,7 @@ export function App() {
       <SlideGrid
         hasVideo={hasVideo}
         slides={deck.slides}
+        filter={deck.settings.filter}
         ghostErase={deck.settings.ghostErase}
         onDelete={deck.removeSlide}
         onMove={deck.moveSlideOrder}
@@ -74,13 +75,16 @@ export function App() {
       <Footer
         filter={deck.settings.filter}
         ghostErase={deck.settings.ghostErase}
+        qualityPreset={deck.settings.qualityPreset}
         slideCount={deck.slides.length}
         exportState={deck.exportState}
         exportNote={deck.exportNote}
         hasOverrideFolder={deck.hasOverrideFolder}
         onFilterChange={(filter) => deck.updateSettings({ filter })}
         onToggleGhost={() => deck.updateSettings({ ghostErase: !deck.settings.ghostErase })}
+        onQualityChange={(qualityPreset) => deck.updateSettings({ qualityPreset })}
         onPickOverrideFolder={() => void deck.pickOverrideFolder()}
+        onClearSlides={() => void deck.clearSlides()}
         onSavePdf={() => void deck.exportPdf()}
       />
     </div>
